@@ -50,6 +50,11 @@ from vllm.spec_decode.util import (Timer, create_logprobs_output,
 from vllm.utils import resolve_obj_by_qualname
 from vllm.worker.worker_base import LoRANotSupportedWorkerBase, WorkerBase
 
+# For Relay Gen - Detecting the end of sentences
+import re
+from typing import Optional
+from transformers import AutoTokenizer
+
 logger = init_logger(__name__)
 
 
@@ -341,6 +346,17 @@ class SpecDecodeWorker(LoRANotSupportedWorkerBase):
         self._disable_logprobs = disable_logprobs
         self._disable_log_stats = disable_log_stats
         self._num_spec_prefill_steps = num_spec_prefill_steps
+        
+        # Class Variables For Relay Gen
+        self.flag = False
+        self.QWEN3_SWITCH_CUES = ["Similarly", "so ", "Now", "Thus", "So ", "Therefore", "hence", "thus", "and", "."] # and 는 확인해보려고 내가 붙임
+        self._ABBR = {
+                "e.g.", "i.e.", "etc.", "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.",
+                "st.", "vs.", "u.s.", "u.k.", "no.", "fig.", "al.", "cf.", "inc.", "dept."
+            }
+        self._CLOSERS = r'["\'\)\]\}»”’]+'
+        self._SENT_END_RE = re.compile(rf'(?:\u2026|\.{{3}}|(?<!\d)[.!?](?!\d))(?:{self._CLOSERS})*\s*$')
+        self.tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B")
 
     def init_device(self) -> None:
         """Initialize both scorer and proposer models.
@@ -756,6 +772,40 @@ class SpecDecodeWorker(LoRANotSupportedWorkerBase):
 
         return True
 
+    def ends_with_complete_sentence(self, text: str) -> bool:
+        if not text or not text.strip():
+            return False
+        s = text.rstrip()
+        if not self._SENT_END_RE.search(s):
+            return False
+        tail = re.sub(rf'(?:{self._CLOSERS})+\s*$', '', s)
+        if tail.endswith("...") or tail.endswith("…"):
+            return True
+        last_token = tail.split()[-1].lower() if tail.split() else ""
+        return last_token not in self._ABBR
+    
+    def first_complete_sentence(self, text: str) -> Optional[Tuple[str, int]]:
+        """text에서 '첫 번째' 완결 문장을 반환 (문장, 문장 끝 char index).
+        없으면 None."""
+        if not text:
+            return None
+        # 문장 후보 단위로 분할(구분자 보존)
+        parts = re.split(r'((?:\u2026|\.{3}|[.!?]))', text)
+        if len(parts) < 2:
+            return None
+        chunks = []
+        # 본문+구분자 묶음으로 재결합
+        for i in range(0, len(parts) - 1, 2):
+            chunks.append(parts[i] + parts[i + 1])
+        # 앞에서부터 누적하며 완결 문장인지 판정
+        acc = ""
+        for chunk in chunks:
+            acc += chunk
+            if self.ends_with_complete_sentence(acc):
+                end_idx = len(acc.rstrip())
+                return acc.strip(), end_idx
+        return None
+
     @nvtx_range("spec_decode_worker._run_speculative_decoding_step")
     def _run_speculative_decoding_step(
             self, execute_model_req: ExecuteModelRequest,
@@ -792,39 +842,81 @@ class SpecDecodeWorker(LoRANotSupportedWorkerBase):
 
         execute_model_req.previous_hidden_states = None
 
-        with Timer() as scoring_timer:
-            proposal_scores = self.scorer.score_proposals(
-                execute_model_req,
-                proposals,
-            )
+        if not self.flag:
+            with Timer() as scoring_timer:
+                proposal_scores = self.scorer.score_proposals(
+                    execute_model_req,
+                    proposals,
+                )
 
-        _, (non_spec_seqs, non_spec_indices) = split_batch_by_proposal_len(
-            execute_model_req.seq_group_metadata_list, proposals.proposal_lens)
-        # With prefill chunking enabled, `non_spec_seqs` contains prefills too:
-        # discard decodes that have already been processed by proposer.
-        non_spec_indices = [
-            idx for idx in non_spec_indices
-            if execute_model_req.seq_group_metadata_list[idx].is_prompt
-        ]
-        if len(non_spec_indices):
-            all_hidden_states = proposal_scores.hidden_states
-            if all_hidden_states is not None:
-                prefill_hidden_states = all_hidden_states[non_spec_indices]
-                execute_model_req.previous_hidden_states = \
-                    prepare_prefill_hidden_states(prefill_hidden_states)
-            # Sync proposer KV cache for prefills.
-            prefill_req = execute_model_req.clone(non_spec_seqs)
-            # TODO avoid sampling here?
-            self.proposer_worker.execute_model(prefill_req)
+            _, (non_spec_seqs, non_spec_indices) = split_batch_by_proposal_len(
+                execute_model_req.seq_group_metadata_list, proposals.proposal_lens)
+            # With prefill chunking enabled, `non_spec_seqs` contains prefills too:
+            # discard decodes that have already been processed by proposer.
+            non_spec_indices = [
+                idx for idx in non_spec_indices
+                if execute_model_req.seq_group_metadata_list[idx].is_prompt
+            ]
+            if len(non_spec_indices):
+                all_hidden_states = proposal_scores.hidden_states
+                if all_hidden_states is not None:
+                    prefill_hidden_states = all_hidden_states[non_spec_indices]
+                    execute_model_req.previous_hidden_states = \
+                        prepare_prefill_hidden_states(prefill_hidden_states)
+                # Sync proposer KV cache for prefills.
+                prefill_req = execute_model_req.clone(non_spec_seqs)
+                # TODO avoid sampling here?
+                self.proposer_worker.execute_model(prefill_req)
 
-        with Timer() as verification_timer:
-            accepted_token_ids, target_logprobs = self._verify_tokens(
-                execute_model_req.seq_group_metadata_list, proposal_scores,
-                proposals, execute_model_req.num_lookahead_slots)
+            with Timer() as verification_timer:
+                accepted_token_ids, target_logprobs = self._verify_tokens(
+                    execute_model_req.seq_group_metadata_list, proposal_scores,
+                    proposals, execute_model_req.num_lookahead_slots)
 
-        stage_times = (proposal_timer.elapsed_time_ms / num_lookahead_slots,
-                       scoring_timer.elapsed_time_ms,
-                       verification_timer.elapsed_time_ms)
+            stage_times = (proposal_timer.elapsed_time_ms / num_lookahead_slots,
+                        scoring_timer.elapsed_time_ms,
+                        verification_timer.elapsed_time_ms)
+        else: # Draft model does all the inference
+            target_logprobs = None
+            prompt_logprobs = None
+            stage_times = (proposal_timer.elapsed_time_ms / num_lookahead_slots, 0.0, 0.0)
+            
+            ptok = proposals.proposal_token_ids
+            print(f"original_proposal_token_ids:{ptok}") # 5 tokens that draft model inferenced
+            if isinstance(ptok, torch.Tensor):
+                ptok = ptok.detach().cpu()
+            if getattr(ptok, "ndim", 1) == 2 and ptok.shape[0] == 1:
+                ptok = ptok.squeeze(0)
+            draft_ids = ptok.tolist()
+            draft_text = self.tokenizer.decode(draft_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False,)
+            draft_toks = self.tokenizer.convert_ids_to_tokens(draft_ids)
+            res_first = self.first_complete_sentence(draft_text)
+            if res_first is not None:
+                first_sent, end_char_idx = res_first
+                first_ids = self.tokenizer.encode(first_sent, add_special_tokens=False)
+                first_ids = torch.as_tensor(first_ids,
+                        dtype=proposals.proposal_token_ids.dtype,
+                        device=proposals.proposal_token_ids.device)
+                first_ids = first_ids.unsqueeze(0)
+            if res_first is not None: # End of sentence detected
+                self.flag = False
+                if first_ids.numel()>5: # If re-encoded id is too long, we will use the whole original token ids
+                    accepted_token_ids = proposals.proposal_token_ids
+                    print("Too Long first token ids!!!")
+                    print("alternate proposal token ids:", proposals.proposal_token_ids)
+                    print("alternate proposal token text:", repr(draft_text))
+                    print("alternate proposal token tokens:", draft_toks)
+                else:
+                    accepted_token_ids = first_ids
+                    print("Sentence end detected!")
+                    print("[first] text:", repr(first_sent))
+                    print("[first] token_ids:", first_ids)
+            else:
+                accepted_token_ids = proposals.proposal_token_ids
+                print("proposal token ids:", proposals.proposal_token_ids)
+                print("proposal token text:", repr(draft_text))
+                print("proposal token tokens:", draft_toks)
+            
 
         return self._create_output_sampler_list(
             execute_model_req.seq_group_metadata_list,
@@ -903,6 +995,23 @@ class SpecDecodeWorker(LoRANotSupportedWorkerBase):
         # metadata.
         accepted_token_ids[original_indices] = accepted_token_ids.clone()
 
+        # Relay Gen starts - This code is only executed when Spec decoding happens
+        acc_token_ids = accepted_token_ids
+        if isinstance(acc_token_ids, torch.Tensor):
+            acc_token_ids = acc_token_ids.detach().cpu()
+        if getattr(acc_token_ids, "ndim", 1) == 2 and acc_token_ids.shape[0] == 1:
+            acc_token_ids = acc_token_ids.squeeze(0)
+        acc_ids = acc_token_ids.tolist()
+        clean_ids = [tid for tid in acc_ids if isinstance(tid, int) and tid >= 0]
+        acc_text  = self.tokenizer.decode(clean_ids, skip_special_tokens=True)
+        acc_toks  = self.tokenizer.convert_ids_to_tokens(clean_ids)
+        print("Accepted tokens:", acc_toks)
+        
+        if any(cue in acc_text for cue in self.QWEN3_SWITCH_CUES):
+            print("switch to small model cue detected:", [cue for cue in self.QWEN3_SWITCH_CUES if cue in acc_text])
+            self.flag = True
+        # Relay Gen ends
+        
         # B x K+1 x D
         hidden_states = proposal_scores.hidden_states
         if hidden_states is not None:
